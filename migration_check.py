@@ -35,7 +35,7 @@ check is a check that silently never runs while the run looks green):
 Exit codes: 0 = every declared check passed; 1 = at least one check FAILED (a block -
 the transform is not proven); 2 = the spec itself is invalid.
 """
-import argparse, csv, json, os, sys
+import argparse, csv, json, os, re, sys
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from datetime import date, datetime
@@ -130,8 +130,12 @@ def _is_sentinel(v):
 
 
 def _num(v):
+    text = str(v)
+    # Decimal discards every underscore, even one outside a pair of digits.
+    if "_" in text and re.search(r"(?<!\d)_|_(?!\d)", text):
+        return False
     try:
-        return Decimal(str(v)).is_finite()
+        return Decimal(text).is_finite()
     except InvalidOperation:
         return False
 

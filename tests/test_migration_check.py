@@ -607,6 +607,20 @@ class DocumentStoresWork(unittest.TestCase):
                 fp.write('{"id":"a","v":0.123456789123456789' + last + '}')
         self.assertEqual(run_dict(spec)[1].returncode, 1)
 
+    def test_numeric_separators_must_be_between_digits(self):
+        spec = {"key": {"source": "id", "destination": "id"},
+                "columns": {"mapped": {"id": "id", "v": "v"}},
+                "reconcile": {"normalize": ["number"]},
+                "contract": {"v": {"type": "number"}}}
+        for value, valid in [("100_", False), ("_100", False), ("1__00", False),
+                             ("100_.0", False), ("1e_2", False), ("100.00", True),
+                             ("1_00", True), (" +1.0_0e0_2 ", True)]:
+            with self.subTest(value=value):
+                out, r = self._run([{"id": "a", "v": 100}], [{"id": "a", "v": value}], spec)
+                self.assertEqual((r.returncode, by_name(out, "destination-contract")["ok"],
+                                  by_name(out, "value-reconciliation")["ok"]),
+                                 (0 if valid else 1, valid, valid), r.stderr)
+
     def test_sentinel_override_is_boolean(self):
         rows = [{"v": "NULL"}]
         for option, code in [(False, 0), (True, 1), ("false", 2)]:
