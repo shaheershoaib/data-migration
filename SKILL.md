@@ -282,8 +282,14 @@ spec error (exit 2), never a silent skip. Every undeclared section prints as NOT
 the cost of its absence, because a thin spec looks identical to a thorough one. Exit 0 =
 every declared check passed; 1 = a check failed, which is a block; 2 = invalid spec.
 
-Every check that can block has a declared way past it, and declaring one is a recorded
-claim: `key.allow_missing` / `allow_unmatched` (a scoped or phased load), `key.identity.min_match_rate`
+JSON and JSONL distinguish absent fields, nulls, empty strings and scalar types.
+Use `reconcile.normalize` only for expected conversions. `trim` and `case` apply to
+text. `number` compares finite numeric values with exact decimal precision. CSV
+cannot represent these distinctions. Use JSONL for sparse records. Both identity
+columns must exist independently of their join keys. A missing, blank, sentinel
+or boolean key or identity fails even if the match threshold is relaxed. `sentinels` accepts a boolean only.
+
+Document why you use each applicable allowance, including `key.allow_missing` / `allow_unmatched` (a scoped or phased load), `key.identity.min_match_rate`
 (almost never), `counterexamples[].allow_no_match`, `contract[col].sentinels: false` ("NA" is
 Namibia), `coverage.skipped` / `deferred` (always with the reason), `allow_empty` (almost
 never), `evidence.decisions[].blocked: true` (rung 3 on that side), `merge.allow_same_source_merges`,
