@@ -555,6 +555,78 @@ class DocumentStoresWork(unittest.TestCase):
                                    "orders": "orders", "orders[]": "orders[]"}},
             "reconcile": {}}
 
+    def test_optional_fields_distinguish_absent_null_and_empty(self):
+        spec = {"key": {"source": "id", "destination": "id"},
+                "columns": {"mapped": {"id": "id", "v": "v"}}, "reconcile": {}}
+        variants = [{"id": 1}, {"id": 1, "v": None}, {"id": 1, "v": ""}]
+        for a, b in itertools.product(variants, repeat=2):
+            base = [{"id": 0, "v": "base"}]
+            out, r = self._run(base + [a], base + [b], spec)
+            self.assertEqual(r.returncode, int(a != b), r.stderr)
+            self.assertEqual(by_name(out, "value-reconciliation")["ok"], a == b)
+
+    def test_identity_requires_two_real_attributes(self):
+        for col, value, code in [("typo", "Alice", 1), ("v", None, 1),
+                                 ("v", "  ", 1), ("v", "Alice", 0)]:
+            docs = [{"id": "a", "v": value}]
+            key = {"source": "id", "destination": "id",
+                   "identity": {"source": col, "destination": col}}
+            out, r = self._run(docs, docs, {"key": key})
+            self.assertEqual(r.returncode, code, r.stderr)
+            self.assertEqual(by_name(out, "key-identity")["ok"], code == 0)
+
+    def test_keys_and_identity_prove_distinct_meaningful_values(self):
+        key = {"source": "id", "destination": "id",
+               "identity": {"source": "value", "destination": "value"}}
+        spec = {"key": key, "columns": {"mapped": {"id": "id", "value": "value"}},
+                "reconcile": {}}
+        for source, target in [(1, True), ("NULL", "NULL"), ("  ", "  "), (False, False)]:
+            with self.subTest(source=source, target=target):
+                result, run = self._run([{"id": source, "value": "A"}],
+                                        [{"id": target, "value": "A"}], spec)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertFalse(by_name(result, "key-identity")["ok"])
+        docs = [{"id": "a", "value": "a"}]
+        for side in ("source", "destination"):
+            key["identity"][side] = "id"
+            _, run = self._run(docs, docs, spec)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            key["identity"][side] = "value"
+
+    def test_normalize_compares_exact_decimal_values(self):
+        spec = {"key": {"source": "id", "destination": "id"},
+                "columns": {"mapped": {"id": "id", "v": "v"}},
+                "reconcile": {"normalize": ["number"]}}
+        for a, b, code in [("9007199254740992", "9007199254740993", 1),
+                            ("1.00", 1, 0), (True, 1, 1)]:
+            _, r = self._run([{"id": "a", "v": a}], [{"id": "a", "v": b}], spec)
+            self.assertEqual(r.returncode, code, r.stderr)
+        for side, last in [("source", "1"), ("destination", "2")]:
+            spec[side] = os.path.join(TMP, side + ".jsonl")
+            with open(spec[side], "w") as fp:
+                fp.write('{"id":"a","v":0.123456789123456789' + last + '}')
+        self.assertEqual(run_dict(spec)[1].returncode, 1)
+
+    def test_numeric_separators_must_be_between_digits(self):
+        spec = {"key": {"source": "id", "destination": "id"},
+                "columns": {"mapped": {"id": "id", "v": "v"}},
+                "reconcile": {"normalize": ["number"]},
+                "contract": {"v": {"type": "number"}}}
+        for value, valid in [("100_", False), ("_100", False), ("1__00", False),
+                             ("100_.0", False), ("1e_2", False), ("100.00", True),
+                             ("1_00", True), (" +1.0_0e0_2 ", True)]:
+            with self.subTest(value=value):
+                out, r = self._run([{"id": "a", "v": 100}], [{"id": "a", "v": value}], spec)
+                self.assertEqual((r.returncode, by_name(out, "destination-contract")["ok"],
+                                  by_name(out, "value-reconciliation")["ok"]),
+                                 (0 if valid else 1, valid, valid), r.stderr)
+
+    def test_sentinel_override_is_boolean(self):
+        rows = [{"v": "NULL"}]
+        for option, code in [(False, 0), (True, 1), ("false", 2)]:
+            _, r = self._run(rows, rows, {"contract": {"v": {"sentinels": option}}})
+            self.assertEqual(r.returncode, code, r.stderr)
+
     def test_a_dropped_array_member_is_caught(self):
         src = [{"_id": "u1", "name": "A", "address": {"city": "Lisbon"},
                 "orders": [{"n": 1}, {"n": 2}]}]

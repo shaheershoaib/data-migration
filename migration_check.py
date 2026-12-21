@@ -35,8 +35,9 @@ check is a check that silently never runs while the run looks green):
 Exit codes: 0 = every declared check passed; 1 = at least one check FAILED (a block -
 the transform is not proven); 2 = the spec itself is invalid.
 """
-import argparse, csv, json, os, sys
+import argparse, csv, json, os, re, sys
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime
 
 KNOWN_SECTIONS = {"source", "destination", "allow_empty", "key", "columns", "grain",
@@ -50,6 +51,18 @@ KNOWN_TYPES = {"int", "number", "date", "enum"}
 #   3 = schema only. A meaning cannot be derived at 3, so a rung-3 decision must be BLOCKED.
 KNOWN_RUNGS = (1, 2, 3)
 KNOWN_DECISION_KINDS = {"meaning", "precedence", "key", "fallback", "grain"}
+
+
+def _array_text(value):
+    """Canonical JSON with unquoted, exact numeric tokens even inside arrays."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_array_text, value)) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(json.dumps(k) + ": " + _array_text(value[k])
+                                for k in sorted(value)) + "}"
+    return json.dumps(value)
 
 
 def flatten(doc, prefix=""):
@@ -71,7 +84,7 @@ def flatten(doc, prefix=""):
         if isinstance(v, dict):
             out.update(flatten(v, key + "."))
         elif isinstance(v, list):
-            out[key] = json.dumps(v, sort_keys=True, default=str)
+            out[key] = _array_text(v)
             out[key + "[]"] = len(v)
         else:
             out[key] = v
@@ -89,10 +102,10 @@ def read(path):
     ext = os.path.splitext(path)[1].lower()
     if ext in (".jsonl", ".ndjson"):
         with open(path, encoding="utf-8-sig") as f:
-            return [flatten(json.loads(line)) for line in f if line.strip()]
+            return [flatten(json.loads(line, parse_float=Decimal)) for line in f if line.strip()]
     if ext == ".json":
         with open(path, encoding="utf-8-sig") as f:
-            docs = json.load(f)
+            docs = json.load(f, parse_float=Decimal)
         if isinstance(docs, dict):
             # an API-shaped export - {"records": [...]}, {"data": [...]}, {"users": [...]} - is its
             # one list of documents, not one document; treating it as a single row hides everything
@@ -117,9 +130,13 @@ def _is_sentinel(v):
 
 
 def _num(v):
+    text = str(v)
+    # Decimal discards every underscore, even one outside a pair of digits.
+    if "_" in text and re.search(r"(?<!\d)_|_(?!\d)", text):
+        return False
     try:
-        float(v); return True
-    except (TypeError, ValueError):
+        return Decimal(text).is_finite()
+    except InvalidOperation:
         return False
 
 
@@ -140,7 +157,9 @@ def _date(v):
 
 
 def _blank(v):
-    return v is None or v == ""
+    """Keys require real values. Python would otherwise join True to 1."""
+    return (v is None or isinstance(v, bool) or not str(v).strip() or _is_sentinel(v)
+            or (isinstance(v, (float, Decimal)) and not _num(v)))
 
 
 def _when_match(row, when):
@@ -182,11 +201,23 @@ def validate_spec(spec):
     if key is not None:
         _unknown_keys(errors, "key", key, {"source", "destination", "identity", "allow_unmatched", "allow_missing"})
         for req in ("source", "destination"):
-            if req not in key:
+            if not isinstance(key.get(req), str) or not key[req].strip():
                 errors.append("key: missing %r" % req)
-        if key.get("identity"):
-            _unknown_keys(errors, "key.identity", key["identity"],
-                          {"source", "destination", "min_match_rate"})
+        if "identity" in key:
+            ident = key["identity"]
+            if not isinstance(ident, dict):
+                errors.append("key.identity must be an object")
+            else:
+                _unknown_keys(errors, "key.identity", ident,
+                              {"source", "destination", "min_match_rate"})
+                for side in ("source", "destination"):
+                    if not isinstance(ident.get(side), str) or not ident[side].strip():
+                        errors.append("key.identity.%s must name a column" % side)
+                    elif ident[side] == key.get(side):
+                        errors.append("key.identity.%s must be independent of the join key" % side)
+                rate = ident.get("min_match_rate", 1)
+                if not _num(rate) or not 0 <= Decimal(str(rate)) <= 1:
+                    errors.append("key.identity.min_match_rate must be between 0 and 1")
     if spec.get("columns") is not None:
         _unknown_keys(errors, "columns", spec["columns"], {"mapped", "dropped", "defaulted"})
     if spec.get("grain") is not None:
@@ -197,7 +228,9 @@ def validate_spec(spec):
             errors.append("contract.%s: unknown type %r (known: %s)"
                           % (col, t, ", ".join(sorted(KNOWN_TYPES))))
         _unknown_keys(errors, "contract.%s" % col, rule,
-                      {"type", "values", "required", "min", "max"})
+                      {"type", "values", "required", "min", "max", "sentinels"})
+        if not isinstance(rule.get("sentinels", True), bool):
+            errors.append("contract.%s.sentinels must be boolean" % col)
     rec = spec.get("reconcile")
     if rec is not None:
         _unknown_keys(errors, "reconcile", rec, {"columns", "exclude", "normalize"})
@@ -282,12 +315,11 @@ def check_destination_provenance(src, dst, key_spec):
     """
     sk, dk = key_spec["source"], key_spec["destination"]
     allow = int(key_spec.get("allow_unmatched", 0) or 0)
-    source_keys = {(r.get(sk) or "").strip() for r in src}
-    orphans = [(r.get(dk) or "").strip() for r in dst
-               if (r.get(dk) or "").strip() and (r.get(dk) or "").strip() not in source_keys]
+    source_keys = {r.get(sk) for r in src if not _blank(r.get(sk))}
+    orphans = [r.get(dk) for r in dst if not _blank(r.get(dk)) and r.get(dk) not in source_keys]
     return {"check": "destination-provenance", "destination_rows": len(dst),
             "unmatched_in_source": len(orphans), "allow_unmatched": allow,
-            "examples": sorted(orphans)[:5],
+            "examples": sorted(orphans, key=str)[:5],
             "ok": len(orphans) <= allow}
 
 
@@ -301,7 +333,7 @@ def check_key_uniqueness(rows, col, check_name="key-uniqueness"):
     blank = sum(1 for v in vals if _blank(v))
     dupes = [k for k, n in Counter(v for v in vals if not _blank(v)).items() if n > 1]
     return {"check": check_name, "column": col, "duplicate_values": len(dupes),
-            "blank_key_rows": blank, "examples": sorted(dupes)[:5],
+            "blank_key_rows": blank, "examples": sorted(dupes, key=str)[:5],
             "ok": not dupes and not blank}
 
 
@@ -332,7 +364,7 @@ def check_key_identity(src, dst, key_spec):
     si, di = ident["source"], ident["destination"]
     threshold = float(ident.get("min_match_rate", 1.0))
     dmap, ambiguous = _dest_map(dst, dk, value=di)
-    compared = matched = missing = excluded = blank_src = 0
+    compared = matched = missing = excluded = blank_src = blank_identity = 0
     mismatches = []
     for r in src:
         k = r.get(sk)
@@ -346,7 +378,10 @@ def check_key_identity(src, dst, key_spec):
             missing += 1
             continue
         compared += 1
-        if (r.get(si) or "").strip().lower() == (dmap[k] or "").strip().lower():
+        pair = (r.get(si), dmap[k])
+        if any(_blank(v) for v in pair):
+            blank_identity += 1
+        elif str(pair[0]).strip().casefold() == str(pair[1]).strip().casefold():
             matched += 1
         elif len(mismatches) < 5:
             mismatches.append({"key": k, "source": r.get(si), "destination": dmap[k]})
@@ -359,7 +394,9 @@ def check_key_identity(src, dst, key_spec):
             # number was already computed and discarded, so 999 of 1000 rows missing
             # reported ok on a 100% match rate over the 1 that landed.
             "allow_missing": allow_missing,
-            "ok": compared > 0 and rate >= threshold and missing <= allow_missing}
+            "blank_identity_rows": blank_identity,
+            "ok": si != sk and di != dk and compared > 0 and not blank_src and not blank_identity
+                  and rate >= threshold and missing <= allow_missing}
 
 
 def check_reconciliation(src, dst, rec, key_spec, mapped):
@@ -377,8 +414,11 @@ def check_reconciliation(src, dst, rec, key_spec, mapped):
              if s != sk and s not in exclude and (not include or s in include)}
     dmap, ambiguous = _dest_map(dst, dk)
 
+    absent = object()
+
     def norm(v):
-        v = "" if v is None else str(v)
+        if not isinstance(v, str):
+            return v
         if "trim" in normalize:
             v = v.strip()
         if "case" in normalize:
@@ -387,9 +427,10 @@ def check_reconciliation(src, dst, rec, key_spec, mapped):
 
     def same(a, b):
         na, nb = norm(a), norm(b)
-        if na == nb:
+        if type(na) is type(nb) and na == nb:
             return True
-        return "number" in normalize and _num(na) and _num(nb) and float(na) == float(nb)
+        return ("number" in normalize and _num(na) and _num(nb)
+                and Decimal(str(na)) == Decimal(str(nb)))
 
     rows_compared = missing = 0
     by_column = Counter()
@@ -404,11 +445,11 @@ def check_reconciliation(src, dst, rec, key_spec, mapped):
             continue
         rows_compared += 1
         for s_col, d_col in sorted(pairs.items()):
-            if not same(r.get(s_col), drow.get(d_col)):
+            if not same(r.get(s_col, absent), drow.get(d_col, absent)):
                 by_column[s_col] += 1
                 if len(examples) < 5:
-                    examples.append({"key": k, "column": s_col, "source": r.get(s_col),
-                                     "destination": drow.get(d_col)})
+                    examples.append({"key": k, "column": s_col, "source": r.get(s_col, "<absent>"),
+                                     "destination": drow.get(d_col, "<absent>")})
     total = sum(by_column.values())
     return {"check": "value-reconciliation", "rows_compared": rows_compared,
             "columns_compared": sorted(pairs), "mismatched_values": total,
@@ -425,12 +466,12 @@ def check_reconciliation(src, dst, rec, key_spec, mapped):
 def check_column_coverage(src, dst, spec):
     """A row census cannot see a column that was never carried: every row moves, one field
     is silently absent, the count is perfect. Every source column must be ACCOUNTED for."""
-    src_cols = set(src[0].keys()) if src else set()
+    src_cols = {col for row in src for col in row}
     mapped = set((spec.get("mapped") or {}).keys())
     dropped = set(spec.get("dropped") or [])
     defaulted = set(spec.get("defaulted") or [])
     unaccounted = sorted(src_cols - mapped - dropped - defaulted)
-    dst_cols = set(dst[0].keys()) if dst else set()
+    dst_cols = {col for row in dst for col in row}
     missing_targets = sorted(v for v in (spec.get("mapped") or {}).values() if v not in dst_cols)
     return {"check": "column-coverage", "source_columns": len(src_cols),
             "unaccounted": unaccounted, "mapped_target_missing": missing_targets,
@@ -512,11 +553,11 @@ def check_contract(dst, contract):
             if bad:
                 viol.append({"rule": "enum", "unexpected_values": bad[:5]})
         if "min" in rule:
-            bad = [v for v in present if _num(v) and float(v) < rule["min"]]
+            bad = [v for v in present if _num(v) and Decimal(str(v)) < Decimal(str(rule["min"]))]
             if bad:
                 viol.append({"rule": "min", "below": len(bad), "examples": bad[:5]})
         if "max" in rule:
-            bad = [v for v in present if _num(v) and float(v) > rule["max"]]
+            bad = [v for v in present if _num(v) and Decimal(str(v)) > Decimal(str(rule["max"]))]
             if bad:
                 viol.append({"rule": "max", "above": len(bad), "examples": bad[:5]})
         if viol:
@@ -835,14 +876,18 @@ def check_spec_references(spec, src, dst):
     prints `ok`: a typo does not weaken verification, it silently removes it while leaving
     the reassuring line in place. `state` for `status` is the whole exploit.
     """
-    sh = set(src[0].keys()) if src else set()
-    dh = set(dst[0].keys()) if dst else set()
+    sh = {col for row in src for col in row}
+    dh = {col for row in dst for col in row}
     bad = []
 
     def want(col, headers, side, where):
         if col and headers and col not in headers:
             bad.append("%s: '%s' is not a column in the %s" % (where, col, side))
 
+    key = spec.get("key") or {}
+    for side, headers in (("source", sh), ("destination", dh)):
+        want(key.get(side), headers, side, "key." + side)
+        want((key.get("identity") or {}).get(side), headers, side, "key.identity." + side)
     rec = spec.get("reconcile")
     if isinstance(rec, dict):
         mapped = (spec.get("columns") or {}).get("mapped") or {}
@@ -985,7 +1030,7 @@ def main():
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     with open(a.spec, encoding="utf-8") as f:
-        spec = json.load(f)
+        spec = json.load(f, parse_float=Decimal)
     errors = validate_spec(spec)
     if errors:
         # a misdeclared spec is not a passing run - and not a check failure either
@@ -996,7 +1041,7 @@ def main():
     failed = [r for r in results if not r.get("ok", True)]
     if a.json:
         print(json.dumps({"results": results, "failed": len(failed),
-                          "not_run": [{"check": n, "why": w} for n, w in not_run(spec)]}, indent=2))
+                          "not_run": [{"check": n, "why": w} for n, w in not_run(spec)]}, indent=2, default=str))
     else:
         for name, why in not_run(spec):
             print("--    %s (NOT RUN: %s)" % (name, why))
@@ -1015,7 +1060,7 @@ def main():
         for r in results:
             print(("FAIL  " if not r.get("ok", True) else "ok    ") + r["check"])
             if r.get("ok", True):
-                shown = ["%s=%s" % (k, json.dumps(r[k])) for k in EVIDENCE
+                shown = ["%s=%s" % (k, json.dumps(r[k], default=str)) for k in EVIDENCE
                          if k in r and r[k] is not None and r[k] is not True]
                 if shown:
                     print("        " + "  ".join(shown)[:150])
@@ -1033,7 +1078,7 @@ def main():
                         if k in ("check", "ok", "name") or v is None or v == "" \
                                 or v == [] or v == {}:
                             continue
-                        print("        %s: %s" % (k, json.dumps(v)[:160]))
+                        print("        %s: %s" % (k, json.dumps(v, default=str)[:160]))
         # The count of failures is not the whole verdict: "0/1 checks failed" reads as
         # success on a spec that declared almost nothing. Coverage belongs in the summary.
         skipped = not_run(spec)
